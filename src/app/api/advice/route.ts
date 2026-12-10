@@ -64,6 +64,69 @@ function isValidInput(value: unknown): value is CalculatorInput {
 const euro = (n: number) =>
   new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(n);
 
+// Hər model üçün maksimum gözləmə vaxtı
+const MODEL_TIMEOUT_MS = 7000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timeout after ${ms} ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+// AI əlçatan olmayanda: ən böyük rıçaqı rəqəmlərdən sadə qaydalarla seçirik
+function fallbackAdvice(
+  locale: Locale,
+  netRate: number,
+  currentRate: number,
+  billableSharePercent: number
+): string {
+  const gap = netRate - currentRate;
+  const lever: "price" | "time" | "costs" =
+    gap > 0 ? "price" : billableSharePercent < 75 ? "time" : "costs";
+  const rate = euro(netRate);
+  const diff = euro(Math.abs(gap));
+
+  const texts: Record<Locale, Record<typeof lever, string>> = {
+    de: {
+      price: `Ihr größter Hebel ist der Preis: Sie liegen ${diff} pro Stunde unter Ihrem Mindestsatz von ${rate}. Kalkulieren Sie neue Angebote ab sofort mit mindestens ${rate} und passen Sie bestehende Kunden schrittweise an.`,
+      time: `Ihr Preis deckt die Kosten. Der größte Hebel ist jetzt die abrechenbare Zeit: Prüfen Sie in den nächsten 30 Tagen, wo Fahrt- und Bürozeit verloren geht, und bündeln Sie Termine.`,
+      costs: `Ihr Preis und Ihre Auslastung sind solide. Prüfen Sie in den nächsten 30 Tagen Ihre größten Fixkosten wie Fahrzeug, Versicherungen und Software auf Einsparpotenzial.`,
+    },
+    en: {
+      price: `Your biggest lever is price: you are ${diff} per hour below your minimum rate of ${rate}. Quote all new jobs at ${rate} or more from now on and adjust existing customers step by step.`,
+      time: `Your price covers your costs. The biggest lever now is billable time: over the next 30 days, check where travel and office time gets lost and group your appointments.`,
+      costs: `Your price and workload look solid. Over the next 30 days, review your biggest fixed costs, such as vehicle, insurance and software, for savings.`,
+    },
+    it: {
+      price: `La leva più importante è il prezzo: sei ${diff} all'ora sotto la tua tariffa minima di ${rate}. Da subito fai i nuovi preventivi ad almeno ${rate} e adegua i clienti esistenti gradualmente.`,
+      time: `Il tuo prezzo copre i costi. Ora la leva più importante è il tempo fatturabile: nei prossimi 30 giorni verifica dove perdi tempo tra spostamenti e ufficio e raggruppa gli appuntamenti.`,
+      costs: `Prezzo e carico di lavoro sono solidi. Nei prossimi 30 giorni controlla i costi fissi più alti, come veicolo, assicurazioni e software, per trovare risparmi.`,
+    },
+    es: {
+      price: `Tu mayor palanca es el precio: estás ${diff} por hora por debajo de tu tarifa mínima de ${rate}. Presupuesta los nuevos trabajos a partir de ahora con al menos ${rate} y ajusta poco a poco a los clientes actuales.`,
+      time: `Tu precio cubre los costes. Ahora la mayor palanca es el tiempo facturable: en los próximos 30 días revisa dónde pierdes tiempo en desplazamientos y oficina y agrupa tus citas.`,
+      costs: `Tu precio y tu carga de trabajo son sólidos. En los próximos 30 días revisa tus mayores costes fijos, como vehículo, seguros y software, para ahorrar.`,
+    },
+    nl: {
+      price: `Je grootste hefboom is de prijs: je zit ${diff} per uur onder je minimale tarief van ${rate}. Bereken nieuwe offertes vanaf nu met minstens ${rate} en pas bestaande klanten stap voor stap aan.`,
+      time: `Je prijs dekt je kosten. De grootste hefboom is nu declarabele tijd: kijk de komende 30 dagen waar reistijd en kantoortijd verloren gaan en plan afspraken slimmer.`,
+      costs: `Je prijs en bezetting zijn goed. Bekijk de komende 30 dagen je grootste vaste kosten, zoals voertuig, verzekeringen en software, op besparingen.`,
+    },
+  };
+
+  return texts[locale][lever];
+}
+
 export async function POST(request: Request) {
   try {
     const body = await request.json();
@@ -93,28 +156,39 @@ IMPORTANT: Write your entire answer in ${LANGUAGE_NAMES[locale]} only.`;
 
 
 
-        // Əsas model alınmasa (429 limit / 503 yüklənmə), ehtiyat modelə keçirik
-    const models = [MODEL, "gemini-2.5-flash-lite"];
+    // Model alınmasa (429 limit / 503 yüklənmə / 404 bağlanmış model / timeout),
+    // növbəti modelə keçirik. gemini-2.5-flash-lite Google tərəfindən bağlanıb.
+    const models = Array.from(
+      new Set([MODEL, "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"])
+    );
     let advice = "";
-    let lastError: unknown;
 
     for (const model of models) {
       try {
-        const response = await ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: { systemInstruction: INSTRUCTIONS[locale] },
-        });
+        const response = await withTimeout(
+          ai.models.generateContent({
+            model,
+            contents: prompt,
+            config: { systemInstruction: INSTRUCTIONS[locale] },
+          }),
+          MODEL_TIMEOUT_MS
+        );
         // Markdown simvollarını təmizləyirik
         advice = (response.text ?? "").replace(/[*_#]/g, "").trim();
         if (advice) break;
       } catch (err) {
-        lastError = err;
         console.warn(`Model ${model} failed, trying next`, err);
       }
     }
 
-    if (!advice) throw lastError ?? new Error("Empty response");
+    // Heç bir model cavab verməsə, istifadəçi xəta yox, rəqəmlərə əsaslanan məsləhət görür
+    if (!advice) {
+      console.warn("All AI models failed, using rule-based fallback advice");
+      return NextResponse.json({
+        advice: fallbackAdvice(locale, r.netRate, currentRate, input.billableSharePercent),
+        fallback: true,
+      });
+    }
     return NextResponse.json({ advice });
   } catch (error) {
     console.error("AI advice error:", error);
